@@ -1,0 +1,12 @@
+[project]
+name = "comfyui-palette-match"
+description = "Corrects a picture's colours toward a reference's, colour by colour (skin to skin, shirt to shirt), leaving the background as it is: for a character drawn again from another angle whose colours drifted."
+version = "1.0.0"
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Thomukas1/comfyui-palette-match"
+
+[tool.comfy]
+DisplayName = "Palette Color Match"
