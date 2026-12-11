@@ -41,12 +41,13 @@ scipy and torch).
 
 1. Add **Palette Color Match** (under *image/color*) after the VAE Decode.
 2. `image` is the picture to correct, the decoded view; `reference` is the
-   picture with the right colours, the one the view was drawn from.
+   picture with the right colours, the one the view was drawn from. Both have
+   the character on a plain backdrop, such as white.
 3. Use its `image` output in place of the decoded one.
 
-On a plain backdrop, it finds the character by itself. On a scene, give
-`image_mask` and `reference_mask`, 1 on the character (from a
-background-removal node, for example).
+There is nothing to set. A batch of images is corrected picture by picture,
+against one reference or a batch of them. It works at any size: its
+distances are between colours, not pixels.
 
 ## How it works
 
@@ -54,10 +55,12 @@ background-removal node, for example).
    area the colour of the picture's border and connected to it. Near-white
    inside the outlines, such as cream or highlights, stays part of the
    character.
-2. **Find each character's main colours** (`colors` of them) by k-means in
-   Lab, a colour space where distance follows how different colours look.
+2. **Find each character's main colours** by k-means in Lab, a colour space
+   where distance follows how different colours look, then merge colours
+   that are nearly the same (shades of one skin), so each picture gets about
+   one per distinct colour, however many the character has.
 3. **Pair the colours it is sure of:** a colour of the picture and one of the
-   reference that are each other's nearest, closer than `max_distance`.
+   reference that are each other's nearest, and close.
 4. **Fit one overall shift** to those pairs: lightness, saturation, hue and
    tint, the same for every colour ("everything a little paler and cooler").
    A pair that disagrees with the rest counts less, so one wrong pair is
@@ -71,24 +74,11 @@ So a small detail it can't pair for sure (a belt buckle, the eyes, a badge)
 is never sent to another colour: it takes the overall shift, which is close
 for it. Detail lowers how much is corrected exactly, never what is correct.
 
-## Inputs
+Outside the character, the output's pixels are the input's, unchanged.
 
-| Input | Default | What it does |
-|---|---|---|
-| `image` | | The picture to correct. A batch is corrected picture by picture. |
-| `reference` | | The picture with the right colours. A batch of references pairs with the batch of images; one reference serves them all. |
-| `colors` | 12 | How many main colours each character is split into. More tells close colours apart, such as red-orange skin from a red shirt. |
-| `max_distance` | 20 | Two colours farther apart than this (in Lab) are never taken for the same colour. |
-| `softness` | 4 | How smoothly pixels between two colours blend their moves. Higher lets a main colour borrow the move of a nearby shading colour; lower snaps harder. |
-| `strength` | 1.0 | 1 moves the colours onto the reference's; 0.5 halfway. |
-| `image_mask` | | Optional: 1 on the character in `image`. Without it, everything but a plain backdrop. |
-| `reference_mask` | | Optional: 1 on the character in `reference`. Without it, everything but a plain backdrop. |
-
-## Outputs
-
-- `image`: the corrected picture. Outside the character, its pixels are the
-  input's, unchanged.
-- `mask`: where it corrected, the character, to check what it found.
+Its settings were tuned on two characters, one with a few large colours and
+one with small details (a belt, a hat band, eyes), and are fixed in the code
+(the constants at the top of `palette_match.py`, each explained there).
 
 ## Limits
 
@@ -101,9 +91,9 @@ for it. Detail lowers how much is corrected exactly, never what is correct.
   it to the wrong colour.
 - **Colours the reference shows.** A colour the reference doesn't show (a
   backpack seen only from behind) takes the overall shift.
-- **A plain backdrop, or masks.** Without masks, a busy background is taken
-  for part of the character. A picture where no character is found raises an
-  error, so the run stops instead of correcting the wrong part.
+- **A plain backdrop.** A busy background is taken for part of the
+  character. A picture where no character is found raises an error, so the
+  run stops instead of correcting the wrong part.
 
 ## Licence
 

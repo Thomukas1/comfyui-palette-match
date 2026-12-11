@@ -1,12 +1,13 @@
 """Palette Color Match: correct a picture's colours toward a reference's, leaving the background as it is.
 
-Made for a character drawn again from another angle or in another pose, whose colours drift a little from its
-reference (skin paler, cream turned white). It finds the main colours (the palette) of the character in each picture
-by k-means in Lab and pairs those it is sure of: two colours, one in each picture, that are each other's nearest and
-closer than `max_distance`. From the sure pairs it fits one overall shift (lightness gain and offset; saturation, hue
-and a tint, the same for every colour), applied to every colour; then each sure pair is moved the rest of the way onto
-the reference's colour. Every pixel takes a soft blend of its colours' remaining moves (`softness`), so lines, shading
-and anti-aliased edges move smoothly with the flat colours.
+Made for a character drawn again from another angle or in another pose, on a plain backdrop, whose colours drift a
+little from its reference (skin paler, cream turned white). It takes only the two pictures: the settings below were
+tuned on two characters and are constants, not inputs. It finds the main colours (the palette, COLORS of them) of the
+character in each picture by k-means in Lab and pairs those it is sure of: two colours, one in each picture, that are
+each other's nearest and closer than MAX_DISTANCE. From the sure pairs it fits one overall shift (lightness gain and
+offset; saturation, hue and a tint, the same for every colour), applied to every colour; then each sure pair is moved
+the rest of the way onto the reference's colour. Every pixel takes a soft blend of its colours' remaining moves
+(SOFTNESS), so lines, shading and anti-aliased edges move smoothly with the flat colours.
 
 Traps:
 - Pairing every colour with its nearest in the reference breaks on detailed characters: k-means gives its clusters to
@@ -23,28 +24,37 @@ Traps:
   highlight, under half a percent) would take the whole remaining move of the nearest palette colour, a lighter grey,
   however far it is. The remaining move fades with the distance to the nearest palette colour (REACH), so such pixels
   take only the overall shift.
-- `softness` wide enough (8) lets a main colour borrow the remaining move of a nearby shading colour, which may pair
+- More palette colours than the character has distinct colours split a main colour into shades, and differently in
+  the two pictures: with 20, the view's skin (18% of the character) paired with a small darker skin shade of the
+  reference (1%) and was pulled toward it, ending farther off than uncorrected. Merging colours closer than MERGE
+  gives about one palette colour per distinct colour. Of merges 6 to 16 and starts 12 to 24, merge 16 from 12 kept
+  every measured part of both test characters within 2.5 delta E; a larger start only helped a belt a little.
+- SOFTNESS wide enough (8) lets a main colour borrow the remaining move of a nearby shading colour, which may pair
   with a darker one; 4 kept the main colours within 1 delta E of the reference's.
 
 Whole-image colour transfers (Reinhard, MKL, histogram matching) compare averages over everything in the frame: a side
 view has a different mix of hair, skin and background than the front, so they overshoot, and they tint the
-background. The character is found, when no mask is given, as everything but the backdrop: the area the colour of the
-picture's border and connected to it, so near-white inside the outlines (cream, highlights) stays part of the
-character. That needs a plain backdrop; on a scene, give masks (1 on the character). There is no fallback: a picture
-with no character in it raises an error.
+background. The character is found as everything but the backdrop: the area the colour of the picture's border and
+connected to it, so near-white inside the outlines (cream, highlights) stays part of the character. A busy background
+is taken for part of the character. There is no fallback: a picture with no character in it raises an error.
 """
 import numpy as np
 import torch
 from scipy import ndimage
 
-SAMPLES = 40000      # pixels of each character the palette is found from
-BACKDROP = 10.0      # Lab distance from the border's colour within which a pixel is backdrop
-EDGE = 2             # pixels the backdrop is grown by, so the anti-aliased rim around the character stays as it is
-CHUNK = 500000       # pixels moved at once, to bound memory on large pictures
-HUBER = 3.0          # Lab: a sure pair the overall shift misses by more than this counts less in its fit
+# Distances are in Lab, which follows how different colours look, so none depends on the picture's size.
+COLORS = 12          # palette colours k-means starts from, before close ones are merged
+MERGE = 16.0         # palette colours closer than this are merged into one (shades of one skin)
+MAX_DISTANCE = 20.0  # two colours farther apart than this are never taken for the same colour
+SOFTNESS = 4.0       # how smoothly pixels between two palette colours blend their remaining moves
+HUBER = 3.0          # a sure pair the overall shift misses by more than this counts less in its fit
 RIDGE = 0.02         # pull of the overall shift toward no change, as a share of the pairs' weight
-LEFTOVER = 8.0       # Lab: a sure pair still this far apart after the overall shift only takes the overall shift
-REACH = 8.0          # Lab: how far from a palette colour a pixel still takes its move the rest of the way
+LEFTOVER = 8.0       # a sure pair still this far apart after the overall shift only takes the overall shift
+REACH = 8.0          # how far from a palette colour a pixel still takes its move the rest of the way
+BACKDROP = 10.0      # distance from the border's colour within which a pixel is backdrop
+EDGE = 2             # pixels the backdrop is grown by, so the anti-aliased rim around the character stays as it is
+SAMPLES = 40000      # pixels of each character the palette is found from
+CHUNK = 500000       # pixels moved at once, to bound memory on large pictures
 
 _TO_XYZ = np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]])
 _TO_RGB = np.linalg.inv(_TO_XYZ)
@@ -68,10 +78,8 @@ def to_rgb(lab):
     return np.clip(np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - 0.055), 0, 1)
 
 
-def character(lab, mask=None):
-    """Where the character is: the mask if given, else everything but the backdrop connected to the border."""
-    if mask is not None:
-        return mask > 0.5
+def character(lab):
+    """Where the character is: everything but the backdrop, the area the border's colour connected to the border."""
     border = np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]])
     backdrop = np.linalg.norm(lab - np.median(border, 0), axis=-1) < BACKDROP
     regions, _ = ndimage.label(backdrop)
@@ -80,12 +88,13 @@ def character(lab, mask=None):
     return ~ndimage.binary_dilation(backdrop, iterations=EDGE)
 
 
-def palette(pixels, k, seed=0):
-    """The k main colours of pixels (n, 3) by k-means, seeded k-means++ so the same pictures give the same palette."""
+def palette(pixels, seed=0):
+    """The main colours of pixels (n, 3): COLORS by k-means (seeded k-means++, so the same pictures give the same
+    palette), then those closer than MERGE merged, so a picture gets about one per distinct colour."""
     rng = np.random.default_rng(seed)
     if len(pixels) > SAMPLES:
         pixels = pixels[rng.choice(len(pixels), SAMPLES, replace=False)]
-    k = min(k, len(pixels))
+    k = min(COLORS, len(pixels))
     centers = [pixels[rng.integers(len(pixels))]]
     nearest = ((pixels - centers[0]) ** 2).sum(1)
     for _ in range(1, k):
@@ -93,10 +102,31 @@ def palette(pixels, k, seed=0):
         pick = rng.choice(len(pixels), p=nearest / total) if total > 0 else rng.integers(len(pixels))
         centers.append(pixels[pick])
         nearest = np.minimum(nearest, ((pixels - centers[-1]) ** 2).sum(1))
-    centers = np.array(centers)
+    centers = _lloyd(pixels, np.array(centers))
+    # merge on the centers alone, closest first: redoing k-means after each merge took seconds per picture
+    sizes = np.bincount(((pixels[:, None] - centers[None]) ** 2).sum(-1).argmin(1), minlength=len(centers))
+    centers, sizes = list(centers), list(sizes.astype(float))
+    while len(centers) > 1:
+        gaps = np.linalg.norm(np.array(centers)[:, None] - np.array(centers)[None], axis=-1)
+        gaps += np.eye(len(centers)) * 1e9
+        a, b = np.unravel_index(gaps.argmin(), gaps.shape)
+        if gaps[a, b] >= MERGE:
+            break
+        total = max(sizes[a] + sizes[b], 1.0)
+        merged = (centers[a] * sizes[a] + centers[b] * sizes[b]) / total
+        for i in sorted((a, b), reverse=True):
+            del centers[i], sizes[i]
+        centers.append(merged)
+        sizes.append(total)
+    return _lloyd(pixels, np.array(centers))
+
+
+def _lloyd(pixels, centers):
+    """k-means iterations from the given centers."""
     for _ in range(30):
         labels = ((pixels[:, None] - centers[None]) ** 2).sum(-1).argmin(1)
-        moved = np.array([pixels[labels == i].mean(0) if (labels == i).any() else centers[i] for i in range(k)])
+        moved = np.array([pixels[labels == i].mean(0) if (labels == i).any() else centers[i]
+                          for i in range(len(centers))])
         if np.allclose(moved, centers, atol=0.01):
             break
         centers = moved
@@ -136,26 +166,29 @@ def fit_shift(own, ref, weight):
     return params
 
 
-def match(picture, reference, picture_mask, reference_mask, colors, max_distance, softness, strength):
-    """Picture (h, w, 3) in 0-1, corrected toward reference; returns it and the character mask used."""
+def _share(pixels, centers):
+    """Each palette colour's share of the pixels."""
+    labels = ((pixels[::20, None] - centers[None]) ** 2).sum(-1).argmin(1)
+    return np.bincount(labels, minlength=len(centers)) / len(labels)
+
+
+def match(picture, reference):
+    """Picture (h, w, 3) in 0-1, its character's colours corrected toward reference's."""
     lab, ref_lab = to_lab(picture), to_lab(reference)
-    keep, ref_keep = character(lab, picture_mask), character(ref_lab, reference_mask)
+    keep, ref_keep = character(lab), character(ref_lab)
     if not keep.any() or not ref_keep.any():
         raise ValueError('Palette Color Match found no character in the '
                          + ('picture' if not keep.any() else 'reference')
-                         + ': on a busy or uneven background, give a mask')
+                         + ': it needs the character on a plain backdrop')
     pixels, ref_pixels = lab[keep], ref_lab[ref_keep]
-    own, ref = palette(pixels, colors), palette(ref_pixels, colors)
+    own, ref = palette(pixels), palette(ref_pixels)
 
     distance = np.linalg.norm(own[:, None] - ref[None], axis=-1)
     nearest = distance.argmin(1)
     sure = np.array([i for i in range(len(own))
-                     if distance[:, nearest[i]].argmin() == i and distance[i, nearest[i]] < max_distance], dtype=int)
+                     if distance[:, nearest[i]].argmin() == i and distance[i, nearest[i]] < MAX_DISTANCE], dtype=int)
     if len(sure):
-        def share(px, centers):
-            labels = ((px[::20, None] - centers[None]) ** 2).sum(-1).argmin(1)
-            return np.bincount(labels, minlength=len(centers)) / len(labels)
-        area = np.minimum(share(pixels, own)[sure], share(ref_pixels, ref)[nearest[sure]])
+        area = np.minimum(_share(pixels, own)[sure], _share(ref_pixels, ref)[nearest[sure]])
         params = fit_shift(own[sure], ref[nearest[sure]], np.sqrt(area))
     else:
         params = (1.0, 0.0, 1.0, 0.0, 0.0, 0.0)
@@ -168,13 +201,12 @@ def match(picture, reference, picture_mask, reference_mask, colors, max_distance
         part = pixels[start:start + CHUNK]
         d2 = (part ** 2).sum(1, keepdims=True) - 2 * part @ own.T + (own ** 2).sum(1)
         closest = d2.min(1, keepdims=True)
-        weight = np.exp(-(d2 - closest) / (2 * softness ** 2))
+        weight = np.exp(-(d2 - closest) / (2 * SOFTNESS ** 2))
         reach = np.exp(-np.maximum(closest, 0) / (2 * REACH ** 2))   # far from every palette colour: shift only
-        target = shift(part, params) + reach * (weight / weight.sum(1, keepdims=True)) @ rest
-        moved[start:start + CHUNK] = part + (target - part) * strength
+        moved[start:start + CHUNK] = shift(part, params) + reach * (weight / weight.sum(1, keepdims=True)) @ rest
     out = picture.copy()
     out[keep] = to_rgb(moved)
-    return out, keep
+    return out
 
 
 class PaletteColorMatch:
@@ -182,52 +214,27 @@ class PaletteColorMatch:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {
-            'required': {
-                'image': ('IMAGE', {'tooltip': 'the picture to correct, such as a new view of the character'}),
-                'reference': ('IMAGE', {'tooltip': 'the picture with the right colours, such as the character\'s '
-                                                   'front'}),
-                'colors': ('INT', {'default': 12, 'min': 2, 'max': 32,
-                                   'tooltip': 'how many main colours each character is split into; more tells '
-                                              'close colours apart (skin from a red shirt)'}),
-                'max_distance': ('FLOAT', {'default': 20.0, 'min': 0.0, 'max': 100.0, 'step': 0.5,
-                                           'tooltip': 'two colours farther apart than this (Lab) are never taken '
-                                                      'for the same colour'}),
-                'softness': ('FLOAT', {'default': 4.0, 'min': 1.0, 'max': 40.0, 'step': 0.5,
-                                       'tooltip': 'how smoothly pixels between two colours blend their moves; '
-                                                  'lower snaps harder'}),
-                'strength': ('FLOAT', {'default': 1.0, 'min': 0.0, 'max': 2.0, 'step': 0.05,
-                                       'tooltip': '1 moves the colours onto the reference\'s; 0.5 halfway'}),
-            },
-            'optional': {
-                'image_mask': ('MASK', {'tooltip': '1 on the character in image; without it, everything but a '
-                                                   'plain backdrop'}),
-                'reference_mask': ('MASK', {'tooltip': '1 on the character in reference; without it, everything '
-                                                       'but a plain backdrop'}),
-            },
-        }
+        return {'required': {
+            'image': ('IMAGE', {'tooltip': 'the picture to correct: the character drawn again, on a plain '
+                                           'backdrop'}),
+            'reference': ('IMAGE', {'tooltip': 'the picture with the right colours: the one it was drawn from'}),
+        }}
 
-    RETURN_TYPES = ('IMAGE', 'MASK')
-    RETURN_NAMES = ('image', 'mask')
-    OUTPUT_TOOLTIPS = ('the corrected picture', 'where it was corrected: the character')
+    RETURN_TYPES = ('IMAGE',)
+    RETURN_NAMES = ('image',)
+    OUTPUT_TOOLTIPS = ('the picture with its character\'s colours corrected; the backdrop as it was',)
     FUNCTION = 'run'
     CATEGORY = 'image/color'
 
-    def run(self, image, reference, colors, max_distance, softness, strength, image_mask=None, reference_mask=None):
-        def plane(masks, i):
-            return None if masks is None else masks[min(i, masks.shape[0] - 1)].cpu().numpy()
-
-        pictures, masks = [], []
+    def run(self, image, reference):
+        pictures = []
         for i in range(image.shape[0]):
             picture = image[i, :, :, :3].cpu().numpy().astype(np.float64)
             ref = reference[min(i, reference.shape[0] - 1), :, :, :3].cpu().numpy().astype(np.float64)
-            out, keep = match(picture, ref, plane(image_mask, i), plane(reference_mask, i),
-                              colors, max_distance, softness, strength)
             result = image[i].clone()
-            result[:, :, :3] = torch.from_numpy(out).to(image)
+            result[:, :, :3] = torch.from_numpy(match(picture, ref)).to(image)
             pictures.append(result)
-            masks.append(torch.from_numpy(keep.astype(np.float32)))
-        return torch.stack(pictures), torch.stack(masks)
+        return (torch.stack(pictures),)
 
 
 NODE_CLASS_MAPPINGS = {'PaletteColorMatch': PaletteColorMatch}
